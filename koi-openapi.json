@@ -1,0 +1,1177 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "KOI Payments API",
+    "version": "2.1.0",
+    "summary": "Deposits and withdrawals in India over UPI and IMPS",
+    "description": "KOI moves money in and out of Indian bank accounts for online merchants: **deposits** (`type: in`) and **withdrawals** (`type: out`) over UPI, UPI apps and IMPS, settled in INR.\n\nEverything happens through one creation call, `POST /v1/payments/create`. KOI then reports progress to your server, and you can ask for the current state at any time.\n\n## In five minutes\n\n| # | You do | KOI answers |\n|---|--------|-------------|\n| 1 | Ask your KOI manager for an **access token** and the **public signature key** (both are also visible in the merchant cabinet) | — |\n| 2 | Call `POST /v1/payments/create` with `type`, `subtype`, `system` and the amount in `total` | `201` and an order object with `state: WAITING` |\n| 3 | Send the customer to `url`, **or** — in direct mode (`no_ui: true`) — show the bank details from `details` on your own page | — |\n| 4 | Wait for a POST on your `callback` address, check the signature, reply `200` | Notification with the new `state` |\n| 5 | *(optional)* Poll `GET /v1/payments/{id}/status` | Same object as in the notification |\n\n## Environments\n\n| Environment | API | Merchant cabinet |\n|-------------|-----|------------------|\n| Sandbox | `https://test-api.koi.plus` | `https://test-login.koi.plus` |\n| Live | `https://api.koi.plus` | `https://login.koi.plus` |\n\nTokens are not shared between environments: a sandbox token is rejected in live and vice versa.\n\n## Authorization\n\nEvery request carries the header `Authorization: Bearer <access_token>`. A missing or wrong token gets `401 UnauthorizedException`. Keep the token on your backend only — never call KOI from a browser or a mobile app.\n\n## Choosing the method\n\n| What the customer uses | `type` | `subtype` | `system` | `brand` in responses |\n|------------------------|--------|-----------|----------|----------------------|\n| Any UPI app, VPA / QR | `in` | `p2p` | `upi` | `UPI` |\n| UPI intent (opens the UPI app on the phone) | `in` | `acq` | `upi_intent` | `UPI_INTENT` |\n| Paytm | `in` | `p2p` | `upi_i2` | `UPI_PAYTM` |\n| PhonePe | `in` | `p2p` | `upi_i3` | `UPI_PHONEPE` |\n| Navi | `in` | `p2p` | `upi_i4` | `UPI_NAVI` |\n| IMPS bank transfer (deposit) | `in` | `p2p` | `imps` | `IMPS` |\n| IMPS payout to a bank account | `out` | `p2p` | `imps` | `IMPS` |\n| UPI payout to a VPA | `out` | `p2p` | `upi` | `UPI` |\n\nWhich methods are switched on, and the minimum / maximum amount for each, is configured per merchant — ask your manager. Amounts outside the range are refused with `475` (too small) or `476` (too large).\n\n## Hosted page vs direct mode\n\n* **Hosted page** (default, `no_ui` omitted or `false`) — the response contains `url`. Redirect the customer there; KOI shows the amount, bank details and instructions, then returns the customer to your `merchant_url`.\n* **Direct mode** (`no_ui: true`) — `url` is `null` and `details` holds the bank details. You render them in your own cashier:\n  * UPI methods: `upi_account` (VPA, show with a *Copy* button) and, when present, `qr_code_data` (a `upi://pay…` link — render it as a scannable image on desktop, or open it as a deep link on phones);\n  * IMPS: `beneficiary_name`, `ifsc`, `imps` (account number).\n\n  Direct mode is available for `upi`, `upi_i2`, `upi_i3`, `upi_i4` and `imps`. UPI intent works through the hosted page only.\n\nEach set of details is issued for a single order only — never store it for reuse or display it to a different customer.\n\n## Order states\n\nKOI keeps the model simple — five values in `state`:\n\n| `state` | Meaning | What to do |\n|---------|---------|-----------|\n| `WAITING` | Created, customer has not paid yet / payout in progress | Nothing, wait |\n| `SUCCESS` | Money received (deposit) or delivered (payout) | Credit / confirm the order using `client_amount` |\n| `PARTIALLY` | Customer paid less than requested | Credit the amount actually paid (`client_amount`) |\n| `CORRECTION` | Amount of an already processed order was adjusted | Replace the credited amount with the new `client_amount` |\n| `REJECTED` | Declined, expired, cancelled or reversed. Reason in `err_message` | Mark the order failed; for a payout return the funds to the customer |\n\n**A final state is not frozen.** A `REJECTED` deposit can turn into `SUCCESS` if the customer paid late, and a `SUCCESS` payout can turn into `REJECTED` if the recipient's bank sends the money back. Always apply the latest notification and compare it with what you already stored — KOI sends the full new values, never a difference.\n\n## Notifications (callbacks)\n\nOn every state change KOI sends `POST` to the address from `callback` with the order object as JSON (all fields, including those equal to `null`).\n\n1. **Check the signature.** Header `signature-v1` contains a Base64 RSA signature (PKCS#1 v1.5, SHA-256) of the request body. Verify it with the public signature key from the cabinet. Sign-check the body as JSON text exactly as serialised by KOI (in Node.js `JSON.stringify` of the parsed body gives the same text).\n2. **Find the order** by `unique_id` (yours) or `id` (KOI's).\n3. **Apply it idempotently** — the same notification can arrive more than once.\n4. **Reply `200` or `201`.** Any other status, or no answer, is treated as not delivered and KOI keeps re-sending the notification during the following 24 h.\n\n## Your order ID\n\n`unique_id` is your own identifier (5–64 characters). It must be unique per order: a second `create` with a `unique_id` that already exists is refused with `457 PaymentWrongStateError`. Store the KOI `id` returned in the response — the status and appeal calls use it.\n\n## Errors\n\nAll errors share one shape: `statusCode`, `error` (machine-readable class) and `message`. Field validation failures (`400`) additionally contain `validationErrors` — one entry per invalid field with a `children` list for nested objects such as `out_credentials`.\n\n| HTTP | `error` | When |\n|------|---------|------|\n| 400 | `PropertiesValidationErrors` | Invalid or missing fields |\n| 400 | `BadRequestException` | Method not available in the requested mode, malformed appeal |\n| 401 | `UnauthorizedException` | Token missing, wrong, or merchant disabled |\n| 402 | `MerchantMaxDepositError` | Overdraft limit reached (pending payouts reserve balance) |\n| 404 | `PaymentNotFoundError` | No order with this `id` |\n| 429 | `ThrottlerException` | Too many requests — slow down status polling |\n| 455 | `NoMoreRoutesLeftError` | No route can process the order right now — try later or another method |\n| 457 | `PaymentWrongStateError` | `unique_id` already used |\n| 475 | `MerchantMinDepositError` | Amount below the merchant minimum |\n| 476 | `MerchantMaxDepositError` | Amount above the merchant maximum |\n\n## Support\n\nTechnical questions: **techintegration@koi.plus** or your KOI integration chat.",
+    "contact": {
+      "name": "KOI integration team",
+      "email": "techintegration@koi.plus"
+    }
+  },
+  "servers": [
+    {
+      "url": "https://test-api.koi.plus",
+      "description": "Sandbox"
+    },
+    {
+      "url": "https://api.koi.plus",
+      "description": "Live"
+    }
+  ],
+  "security": [
+    {
+      "accessToken": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "Orders",
+      "description": "Create deposits and withdrawals and follow their state."
+    },
+    {
+      "name": "Appeals",
+      "description": "Send proof of payment when a customer says the money left their account but the order is not credited."
+    },
+    {
+      "name": "Account",
+      "description": "Merchant account information."
+    }
+  ],
+  "paths": {
+    "/v1/payments/create": {
+      "post": {
+        "operationId": "createOrder",
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Create an order",
+        "description": "Opens a deposit (`type: in`) or a withdrawal (`type: out`). The answer is the order in state `WAITING`; further changes arrive as notifications on `callback`.\n\n* Hosted page: redirect the customer to `url`.\n* Direct mode (`no_ui: true`): show `details` yourself.\n* Withdrawal with `out_credentials`: nothing to show, KOI starts the transfer immediately.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateOrder"
+              },
+              "examples": {
+                "deposit_upi": {
+                  "summary": "Deposit — UPI, hosted page",
+                  "value": {
+                    "type": "in",
+                    "subtype": "p2p",
+                    "system": "upi",
+                    "total": "2500.00",
+                    "currency": "INR",
+                    "unique_id": "ORD-2026-000184",
+                    "account": "player_48213",
+                    "callback": "https://shop.example.in/koi/notify",
+                    "merchant_url": "https://shop.example.in/cashier/done"
+                  }
+                },
+                "deposit_intent": {
+                  "summary": "Deposit — UPI intent",
+                  "value": {
+                    "type": "in",
+                    "subtype": "acq",
+                    "system": "upi_intent",
+                    "total": "3200.00",
+                    "currency": "INR",
+                    "unique_id": "ORD-2026-000185",
+                    "account": "player_48213",
+                    "callback": "https://shop.example.in/koi/notify",
+                    "merchant_url": "https://shop.example.in/cashier/done"
+                  }
+                },
+                "deposit_phonepe_direct": {
+                  "summary": "Deposit — PhonePe, direct mode",
+                  "value": {
+                    "type": "in",
+                    "subtype": "p2p",
+                    "system": "upi_i3",
+                    "total": "4100.00",
+                    "currency": "INR",
+                    "unique_id": "ORD-2026-000186",
+                    "account": "player_77102",
+                    "callback": "https://shop.example.in/koi/notify",
+                    "merchant_url": "https://shop.example.in/cashier/done",
+                    "no_ui": true,
+                    "sender_name": "Kiran Rao"
+                  }
+                },
+                "deposit_imps_direct": {
+                  "summary": "Deposit — IMPS, direct mode",
+                  "value": {
+                    "type": "in",
+                    "subtype": "p2p",
+                    "system": "imps",
+                    "total": "6000.00",
+                    "currency": "INR",
+                    "unique_id": "ORD-2026-000187",
+                    "account": "player_77102",
+                    "callback": "https://shop.example.in/koi/notify",
+                    "merchant_url": "https://shop.example.in/cashier/done",
+                    "no_ui": true
+                  }
+                },
+                "withdrawal_imps": {
+                  "summary": "Withdrawal — IMPS to bank account",
+                  "value": {
+                    "type": "out",
+                    "subtype": "p2p",
+                    "system": "imps",
+                    "total": "5000.00",
+                    "currency": "INR",
+                    "unique_id": "WD-2026-000091",
+                    "account": "player_48213",
+                    "callback": "https://shop.example.in/koi/notify",
+                    "merchant_url": "https://shop.example.in/cashier/done",
+                    "out_credentials": {
+                      "full_name": "Anil Verma",
+                      "ifsc": "ICIC0001234",
+                      "imps": "50100234567812"
+                    }
+                  }
+                },
+                "withdrawal_upi": {
+                  "summary": "Withdrawal — UPI to VPA",
+                  "value": {
+                    "type": "out",
+                    "subtype": "p2p",
+                    "system": "upi",
+                    "total": "2500.00",
+                    "currency": "INR",
+                    "unique_id": "WD-2026-000092",
+                    "account": "player_48213",
+                    "callback": "https://shop.example.in/koi/notify",
+                    "merchant_url": "https://shop.example.in/cashier/done",
+                    "out_credentials": {
+                      "full_name": "Anil Verma",
+                      "upi_account": "anil.verma@okaxis"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Order created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                },
+                "examples": {
+                  "hosted_page": {
+                    "summary": "Deposit, hosted page",
+                    "value": {
+                      "id": "01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1",
+                      "brand": "UPI",
+                      "url": "https://pay.example-koi.in/c/8hq2k1x0",
+                      "unique_id": "ORD-2026-000184",
+                      "state": "WAITING",
+                      "client_amount": null,
+                      "err_message": null,
+                      "payment_amount": "2500.00",
+                      "currency": "INR",
+                      "created_date": "2026-12-17T10:41:05.112Z",
+                      "paid_date": null,
+                      "details": null
+                    }
+                  },
+                  "direct_upi": {
+                    "summary": "Deposit, direct mode — UPI details",
+                    "value": {
+                      "id": "01a2838a-81d4-7a02-b3c5-0e9d2f71a4c8",
+                      "brand": "UPI_PHONEPE",
+                      "url": null,
+                      "unique_id": "ORD-2026-000186",
+                      "state": "WAITING",
+                      "client_amount": null,
+                      "err_message": null,
+                      "payment_amount": "4100.00",
+                      "currency": "INR",
+                      "created_date": "2026-12-17T10:42:18.530Z",
+                      "paid_date": null,
+                      "details": {
+                        "type": "upi",
+                        "upi_account": "koimerchant7@icici",
+                        "qr_code_data": "upi://pay?pa=koimerchant7@icici&cu=INR&am=4100.00"
+                      }
+                    }
+                  },
+                  "direct_imps": {
+                    "summary": "Deposit, direct mode — IMPS details",
+                    "value": {
+                      "id": "01a2838a-86aa-7d31-8e60-4b7a9c02f5d3",
+                      "brand": "IMPS",
+                      "url": null,
+                      "unique_id": "ORD-2026-000187",
+                      "state": "WAITING",
+                      "client_amount": null,
+                      "err_message": null,
+                      "payment_amount": "6000.00",
+                      "currency": "INR",
+                      "created_date": "2026-12-17T10:43:02.004Z",
+                      "paid_date": null,
+                      "details": {
+                        "type": "imps",
+                        "beneficiary_name": "Sai Traders",
+                        "ifsc": "HDFC0004411",
+                        "imps": "50200077123456"
+                      }
+                    }
+                  },
+                  "withdrawal": {
+                    "summary": "Withdrawal accepted",
+                    "value": {
+                      "id": "01a2838a-8b02-73f9-a1d4-6c3e8b5f0a27",
+                      "brand": "IMPS",
+                      "url": null,
+                      "unique_id": "WD-2026-000091",
+                      "state": "WAITING",
+                      "client_amount": null,
+                      "err_message": null,
+                      "payment_amount": "5000.00",
+                      "currency": "INR",
+                      "created_date": "2026-12-17T10:44:40.771Z",
+                      "paid_date": null,
+                      "details": null
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "validationErrors": [
+                    {
+                      "property": "merchant_url",
+                      "message": "merchant_url must be a valid URL with https",
+                      "children": []
+                    },
+                    {
+                      "property": "subtype",
+                      "message": "subtype must be one of the following values: p2p, acq",
+                      "children": []
+                    }
+                  ],
+                  "status": 400,
+                  "error": "PropertiesValidationErrors",
+                  "message": "Properties Validation Errors",
+                  "statusCode": 400
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "402": {
+            "description": "Overdraft limit reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "message": "Requested amount (M[75000.000000, INR]) ... overdraft limit is - (M[-15000.000000, INR]).",
+                  "error": "MerchantMaxDepositError",
+                  "statusCode": 402
+                }
+              }
+            }
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          },
+          "455": {
+            "description": "No route available",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "message": "Failed to find route for payment, no route was found.",
+                  "error": "NoMoreRoutesLeftError",
+                  "statusCode": 455
+                }
+              }
+            }
+          },
+          "457": {
+            "description": "unique_id already used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "message": "Payment (01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1) is in wrong state - (ROUTED[10]). Message: Trying to handle WAITING_FOR_PAYER state",
+                  "error": "PaymentWrongStateError",
+                  "statusCode": 457
+                }
+              }
+            }
+          },
+          "475": {
+            "description": "Below merchant minimum",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "message": "Payment amount (1000.00 is less than allowed minimum amount (2000)",
+                  "error": "MerchantMinDepositError",
+                  "statusCode": 475
+                }
+              }
+            }
+          },
+          "476": {
+            "description": "Above merchant maximum",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "message": "Payment amount (99999999.00 is greater than allowed maximum amount (50000)",
+                  "error": "MerchantMaxDepositError",
+                  "statusCode": 476
+                }
+              }
+            }
+          }
+        },
+        "callbacks": {
+          "orderStateChanged": {
+            "{$request.body#/callback}": {
+              "post": {
+                "summary": "State notification",
+                "description": "Sent on every change of `state`. Verify `signature-v1`, apply idempotently and reply `200`/`201`; otherwise KOI keeps re-sending it during the following 24 h. See *Notifications* in the overview.",
+                "parameters": [
+                  {
+                    "name": "signature-v1",
+                    "in": "header",
+                    "required": true,
+                    "description": "Base64 RSA (PKCS#1 v1.5, SHA-256) signature of the JSON body.",
+                    "schema": {
+                      "type": "string"
+                    }
+                  }
+                ],
+                "requestBody": {
+                  "content": {
+                    "application/json": {
+                      "schema": {
+                        "$ref": "#/components/schemas/Order"
+                      },
+                      "examples": {
+                        "success": {
+                          "summary": "Deposit credited",
+                          "value": {
+                            "id": "01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1",
+                            "brand": "UPI",
+                            "url": null,
+                            "unique_id": "ORD-2026-000184",
+                            "state": "SUCCESS",
+                            "client_amount": "2500.00",
+                            "err_message": null,
+                            "payment_amount": "2500.00",
+                            "processed_amount": "2575.00",
+                            "commission": "75.00",
+                            "currency": "INR",
+                            "created_date": "2026-12-17T10:41:05.112Z",
+                            "paid_date": "2026-12-17T10:46:51.390Z",
+                            "details": null
+                          }
+                        },
+                        "partially": {
+                          "summary": "Customer paid less",
+                          "value": {
+                            "id": "01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1",
+                            "brand": "UPI",
+                            "url": null,
+                            "unique_id": "ORD-2026-000184",
+                            "state": "PARTIALLY",
+                            "client_amount": "2000.00",
+                            "err_message": null,
+                            "payment_amount": "2500.00",
+                            "processed_amount": "2060.00",
+                            "commission": "60.00",
+                            "currency": "INR",
+                            "created_date": "2026-12-17T10:41:05.112Z",
+                            "paid_date": "2026-12-17T10:46:51.390Z",
+                            "details": null
+                          }
+                        },
+                        "correction": {
+                          "summary": "Amount adjusted after success",
+                          "value": {
+                            "id": "01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1",
+                            "brand": "UPI",
+                            "url": null,
+                            "unique_id": "ORD-2026-000184",
+                            "state": "CORRECTION",
+                            "client_amount": "3000.00",
+                            "err_message": null,
+                            "payment_amount": "2500.00",
+                            "processed_amount": "3090.00",
+                            "commission": "90.00",
+                            "currency": "INR",
+                            "created_date": "2026-12-17T10:41:05.112Z",
+                            "paid_date": "2026-12-17T11:20:03.018Z",
+                            "details": null
+                          }
+                        },
+                        "rejected": {
+                          "summary": "Customer did not pay in time",
+                          "value": {
+                            "id": "01a2838a-90ee-7b6c-82f1-3d9a0e4c7b15",
+                            "brand": "UPI_INTENT",
+                            "url": null,
+                            "unique_id": "ORD-2026-000185",
+                            "state": "REJECTED",
+                            "client_amount": null,
+                            "err_message": "Expired by timeout",
+                            "payment_amount": "3200.00",
+                            "currency": "INR",
+                            "created_date": "2026-12-17T10:41:40.220Z",
+                            "paid_date": null,
+                            "details": null
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
+                "responses": {
+                  "200": {
+                    "description": "Accepted"
+                  },
+                  "201": {
+                    "description": "Accepted"
+                  }
+                },
+                "x-codeSamples": [
+                  {
+                    "lang": "Python",
+                    "label": "Verify signature",
+                    "source": "import base64, json\nfrom cryptography.hazmat.primitives import hashes, serialization\nfrom cryptography.hazmat.primitives.asymmetric import padding\n\nPUBLIC_KEY = serialization.load_pem_public_key(open(\"koi_public.pem\", \"rb\").read())\n\ndef koi_signature_ok(raw_body: bytes, header_value: str) -> bool:\n    # Re-serialise like JSON.stringify: no spaces, original key order, no ASCII escaping\n    body = json.dumps(json.loads(raw_body), separators=(\",\", \":\"), ensure_ascii=False).encode()\n    try:\n        PUBLIC_KEY.verify(base64.b64decode(header_value), body, padding.PKCS1v15(), hashes.SHA256())\n        return True\n    except Exception:\n        return False"
+                  },
+                  {
+                    "lang": "PHP",
+                    "label": "Verify signature",
+                    "source": "<?php\n$raw  = file_get_contents('php://input');\n$sig  = base64_decode($_SERVER['HTTP_SIGNATURE_V1'] ?? '');\n$body = json_encode(json_decode($raw, true), JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);\n$key  = openssl_pkey_get_public(file_get_contents('koi_public.pem'));\n\nif (openssl_verify($body, $sig, $key, OPENSSL_ALGO_SHA256) !== 1) {\n    http_response_code(400);   // KOI will retry\n    exit;\n}\n$order = json_decode($raw, true);\n// ... update your order by $order['unique_id'] ...\nhttp_response_code(200);"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "cURL",
+            "label": "Deposit",
+            "source": "curl -X POST https://test-api.koi.plus/v1/payments/create \\\n  -H \"Authorization: Bearer $KOI_TOKEN\" \\\n  -H \"Content-Type: application/json\" \\\n  -d '{\"type\":\"in\",\"subtype\":\"p2p\",\"system\":\"upi\",\"total\":\"2500.00\",\"currency\":\"INR\",\n       \"unique_id\":\"ORD-2026-000184\",\"account\":\"player_48213\",\n       \"callback\":\"https://shop.example.in/koi/notify\",\"merchant_url\":\"https://shop.example.in/cashier/done\"}'"
+          },
+          {
+            "lang": "PHP",
+            "label": "Withdrawal",
+            "source": "<?php\n$ch = curl_init('https://test-api.koi.plus/v1/payments/create');\ncurl_setopt_array($ch, [\n  CURLOPT_POST => true,\n  CURLOPT_RETURNTRANSFER => true,\n  CURLOPT_HTTPHEADER => ['Authorization: Bearer ' . getenv('KOI_TOKEN'), 'Content-Type: application/json'],\n  CURLOPT_POSTFIELDS => json_encode([\n    'type' => 'out', 'subtype' => 'p2p', 'system' => 'imps',\n    'total' => '5000.00', 'currency' => 'INR',\n    'unique_id' => 'WD-2026-000091', 'account' => 'player_48213',\n    'callback' => 'https://shop.example.in/koi/notify',\n    'merchant_url' => 'https://shop.example.in/cashier/done',\n    'out_credentials' => ['full_name' => 'Anil Verma', 'ifsc' => 'ICIC0001234', 'imps' => '50100234567812'],\n  ]),\n]);\n$order = json_decode(curl_exec($ch), true);"
+          }
+        ]
+      }
+    },
+    "/v1/payments/{id}/status": {
+      "get": {
+        "operationId": "getOrder",
+        "tags": [
+          "Orders"
+        ],
+        "summary": "Get order state",
+        "description": "Returns the order by KOI `id` (your `unique_id` is not accepted here). Notifications are the primary channel; poll sparingly — frequent polling ends in `429`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/OrderId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current order",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Order"
+                },
+                "examples": {
+                  "waiting": {
+                    "summary": "Not paid yet",
+                    "value": {
+                      "id": "01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1",
+                      "brand": "UPI",
+                      "url": "https://pay.example-koi.in/c/8hq2k1x0",
+                      "unique_id": "ORD-2026-000184",
+                      "state": "WAITING",
+                      "client_amount": null,
+                      "err_message": null,
+                      "payment_amount": "2500.00",
+                      "currency": "INR",
+                      "created_date": "2026-12-17T10:41:05.112Z",
+                      "paid_date": null,
+                      "details": null
+                    }
+                  },
+                  "success": {
+                    "summary": "Paid",
+                    "value": {
+                      "id": "01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1",
+                      "brand": "UPI",
+                      "url": null,
+                      "unique_id": "ORD-2026-000184",
+                      "state": "SUCCESS",
+                      "client_amount": "2500.00",
+                      "err_message": null,
+                      "payment_amount": "2500.00",
+                      "processed_amount": "2575.00",
+                      "commission": "75.00",
+                      "currency": "INR",
+                      "created_date": "2026-12-17T10:41:05.112Z",
+                      "paid_date": "2026-12-17T10:46:51.390Z",
+                      "details": null
+                    }
+                  },
+                  "rejected": {
+                    "summary": "Declined",
+                    "value": {
+                      "id": "01a2838a-90ee-7b6c-82f1-3d9a0e4c7b15",
+                      "brand": "UPI_INTENT",
+                      "url": null,
+                      "unique_id": "ORD-2026-000185",
+                      "state": "REJECTED",
+                      "client_amount": null,
+                      "err_message": "Expired by timeout",
+                      "payment_amount": "3200.00",
+                      "currency": "INR",
+                      "created_date": "2026-12-17T10:41:40.220Z",
+                      "paid_date": null,
+                      "details": null
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "429": {
+            "$ref": "#/components/responses/TooMany"
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "cURL",
+            "source": "curl https://test-api.koi.plus/v1/payments/01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1/status \\\n  -H \"Authorization: Bearer $KOI_TOKEN\""
+          }
+        ]
+      }
+    },
+    "/v1/payments/{id}/appeal": {
+      "post": {
+        "operationId": "createAppeal",
+        "tags": [
+          "Appeals"
+        ],
+        "summary": "Submit an appeal",
+        "description": "Use when the customer insists the money was sent but the order is `WAITING` or `REJECTED`. Attach the bank receipt or a screenshot showing the UTR; KOI checks it and, if confirmed, the order moves to `SUCCESS` with a regular notification.\n\nThe body **must** be `multipart/form-data` with at least one file.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/OrderId"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "attachments"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "description": "Same KOI order ID as in the path."
+                  },
+                  "comment": {
+                    "type": "string",
+                    "description": "What the customer says, UTR, amount, time of transfer."
+                  },
+                  "attachments": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "string",
+                      "contentMediaType": "application/octet-stream"
+                    },
+                    "description": "Receipt images or PDF. Repeat the field for several files."
+                  }
+                }
+              },
+              "encoding": {
+                "attachments": {
+                  "contentType": "image/png, image/jpeg, application/pdf"
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Appeal registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                },
+                "example": {}
+              }
+            }
+          },
+          "400": {
+            "description": "No file attached or wrong content type",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "message": "At least one attachment is required for an appeal",
+                  "error": "BadRequestException",
+                  "statusCode": 400
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          }
+        },
+        "x-codeSamples": [
+          {
+            "lang": "cURL",
+            "source": "curl -X POST https://test-api.koi.plus/v1/payments/01a2838a-90ee-7b6c-82f1-3d9a0e4c7b15/appeal \\\n  -H \"Authorization: Bearer $KOI_TOKEN\" \\\n  -F id=01a2838a-90ee-7b6c-82f1-3d9a0e4c7b15 \\\n  -F \"comment=UTR 634112907755, paid 3200 INR at 16:12 IST\" \\\n  -F attachments=@receipt.jpg"
+          }
+        ]
+      }
+    },
+    "/v1/partner/balance": {
+      "get": {
+        "operationId": "getBalance",
+        "tags": [
+          "Account"
+        ],
+        "summary": "Get balance",
+        "description": "Available merchant balance. Pending withdrawals are already reserved.",
+        "responses": {
+          "200": {
+            "description": "Balance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Balance"
+                },
+                "example": {
+                  "balance": "184250.00",
+                  "currency": "INR"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "accessToken": {
+        "type": "http",
+        "scheme": "bearer",
+        "description": "Access token from the KOI merchant cabinet or your manager. Separate tokens for sandbox and live."
+      }
+    },
+    "parameters": {
+      "OrderId": {
+        "name": "id",
+        "in": "path",
+        "required": true,
+        "description": "KOI order ID (`id` from the create response).",
+        "schema": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "example": "01a2838a-7c10-7e4b-9d2a-51f0c8a3b6e1"
+      }
+    },
+    "schemas": {
+      "CreateOrder": {
+        "title": "Create order request",
+        "type": "object",
+        "required": [
+          "total",
+          "currency",
+          "type",
+          "subtype",
+          "unique_id",
+          "account",
+          "callback",
+          "merchant_url"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "in",
+              "out"
+            ],
+            "description": "`in` — deposit from the customer, `out` — withdrawal to the customer."
+          },
+          "subtype": {
+            "type": "string",
+            "enum": [
+              "p2p",
+              "acq"
+            ],
+            "description": "`acq` for UPI intent, `p2p` for everything else (see *Choosing the method*)."
+          },
+          "system": {
+            "type": "string",
+            "enum": [
+              "upi",
+              "upi_intent",
+              "imps",
+              "upi_i2",
+              "upi_i3",
+              "upi_i4"
+            ],
+            "description": "Payment rail. `upi_i2` — Paytm, `upi_i3` — PhonePe, `upi_i4` — Navi. If omitted, the customer picks the method on the hosted page."
+          },
+          "total": {
+            "type": "string",
+            "pattern": "^\\d{1,15}(\\.\\d{1,12})?$",
+            "description": "Order amount as a decimal string, e.g. `\"2500.00\"`. Up to 15 digits before and 12 after the point; must be greater than zero.",
+            "examples": [
+              "2500.00"
+            ]
+          },
+          "currency": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 3,
+            "description": "ISO 4217 code. Only `INR` is processed today; lower case is accepted.",
+            "examples": [
+              "INR"
+            ]
+          },
+          "unique_id": {
+            "type": "string",
+            "minLength": 5,
+            "maxLength": 64,
+            "description": "Your order ID. Must be unique — reusing it returns `457`.",
+            "examples": [
+              "ORD-2026-000184"
+            ]
+          },
+          "account": {
+            "type": "string",
+            "maxLength": 128,
+            "description": "Your permanent reference for this customer (player ID, login, e-mail…). Used for risk checks, never shown to the customer.",
+            "examples": [
+              "player_48213"
+            ]
+          },
+          "callback": {
+            "type": "string",
+            "description": "Your HTTPS endpoint for state notifications (see *Notifications*).",
+            "examples": [
+              "https://shop.example.in/koi/notify"
+            ]
+          },
+          "merchant_url": {
+            "type": "string",
+            "pattern": "^https?://.+$",
+            "description": "Where KOI returns the customer after the hosted page. Must be an absolute `http(s)://` URL.",
+            "examples": [
+              "https://shop.example.in/cashier/done"
+            ]
+          },
+          "no_ui": {
+            "type": "boolean",
+            "default": false,
+            "description": "`true` — direct mode: no hosted page, bank details come back in `details`."
+          },
+          "sender_name": {
+            "type": "string",
+            "description": "Optional full name of the paying customer. Helps support match deposits."
+          },
+          "out_credentials": {
+            "$ref": "#/components/schemas/Beneficiary"
+          }
+        },
+        "additionalProperties": false
+      },
+      "Beneficiary": {
+        "title": "Beneficiary (payouts)",
+        "type": "object",
+        "description": "Where to send a withdrawal (`type: out`). `full_name` is mandatory together with `imps` or `upi_account`. If the object is omitted, the customer enters the details on the hosted page.",
+        "properties": {
+          "full_name": {
+            "type": "string",
+            "maxLength": 256,
+            "description": "Account holder name.",
+            "examples": [
+              "Anil Verma"
+            ]
+          },
+          "imps": {
+            "type": "string",
+            "minLength": 10,
+            "maxLength": 32,
+            "description": "Bank account number for IMPS.",
+            "examples": [
+              "50100234567812"
+            ]
+          },
+          "ifsc": {
+            "type": "string",
+            "pattern": "^[A-Za-z]{4}0[A-Za-z0-9]{6}$",
+            "description": "IFSC of the branch; required with `imps`.",
+            "examples": [
+              "ICIC0001234"
+            ]
+          },
+          "upi_account": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9-_.]{1,128}@[a-zA-Z0-9]{1,128}$",
+            "description": "Recipient VPA for UPI payouts.",
+            "examples": [
+              "anil.verma@okaxis"
+            ]
+          },
+          "bank_name": {
+            "type": "string",
+            "description": "Optional bank name, informational."
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "full_name",
+              "imps",
+              "ifsc"
+            ]
+          },
+          {
+            "required": [
+              "full_name",
+              "upi_account"
+            ]
+          }
+        ]
+      },
+      "Order": {
+        "title": "Order",
+        "type": "object",
+        "description": "Order as returned by `create`, `status` and sent in notifications.",
+        "required": [
+          "id",
+          "unique_id",
+          "state",
+          "payment_amount",
+          "currency",
+          "created_date"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "KOI order ID — use it in `/status` and `/appeal`."
+          },
+          "unique_id": {
+            "type": "string",
+            "description": "Your order ID from the request."
+          },
+          "brand": {
+            "type": "string",
+            "enum": [
+              "UPI",
+              "UPI_INTENT",
+              "UPI_PAYTM",
+              "UPI_PHONEPE",
+              "UPI_NAVI",
+              "IMPS"
+            ],
+            "description": "Method the order runs on. Absent while the customer has not chosen one (`system` omitted)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/OrderState"
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Hosted page for the customer. `null` in direct mode and for payouts with `out_credentials`."
+          },
+          "payment_amount": {
+            "type": "string",
+            "description": "Amount you requested (`total`). Never changes."
+          },
+          "client_amount": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Amount the customer actually paid / received. `null` until money moves. **Credit this value.**"
+          },
+          "processed_amount": {
+            "type": "string",
+            "description": "Amount processed including KOI commission. Present once the order is processed."
+          },
+          "commission": {
+            "type": "string",
+            "description": "KOI commission for this order. Present once the order is processed."
+          },
+          "currency": {
+            "type": "string",
+            "examples": [
+              "INR"
+            ]
+          },
+          "err_message": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the order was declined. `null` unless `state` is `REJECTED`."
+          },
+          "created_date": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "paid_date": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the money moved; `null` before that."
+          },
+          "details": {
+            "description": "Bank details for direct mode (`no_ui: true`); `null` otherwise.",
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UpiDetails"
+              },
+              {
+                "$ref": "#/components/schemas/ImpsDetails"
+              }
+            ]
+          }
+        }
+      },
+      "OrderState": {
+        "type": "string",
+        "enum": [
+          "WAITING",
+          "SUCCESS",
+          "PARTIALLY",
+          "CORRECTION",
+          "REJECTED"
+        ],
+        "description": "See *Order states* in the overview."
+      },
+      "UpiDetails": {
+        "title": "UPI details",
+        "type": "object",
+        "required": [
+          "type",
+          "upi_account"
+        ],
+        "properties": {
+          "type": {
+            "const": "upi"
+          },
+          "upi_account": {
+            "type": "string",
+            "description": "VPA the customer pays to."
+          },
+          "qr_code_data": {
+            "type": "string",
+            "description": "`upi://pay…` link with VPA and amount — show as a scannable image or deep link. Not returned for every app method."
+          }
+        }
+      },
+      "ImpsDetails": {
+        "title": "IMPS details",
+        "type": "object",
+        "required": [
+          "type",
+          "imps",
+          "ifsc"
+        ],
+        "properties": {
+          "type": {
+            "const": "imps"
+          },
+          "beneficiary_name": {
+            "type": "string",
+            "description": "Account holder to show the customer."
+          },
+          "ifsc": {
+            "type": "string"
+          },
+          "imps": {
+            "type": "string",
+            "description": "Account number the customer transfers to."
+          }
+        }
+      },
+      "Balance": {
+        "type": "object",
+        "required": [
+          "balance",
+          "currency"
+        ],
+        "properties": {
+          "balance": {
+            "type": "string",
+            "description": "Available balance."
+          },
+          "currency": {
+            "type": "string"
+          }
+        }
+      },
+      "Problem": {
+        "title": "Error",
+        "type": "object",
+        "required": [
+          "statusCode",
+          "message"
+        ],
+        "properties": {
+          "statusCode": {
+            "type": "integer"
+          },
+          "error": {
+            "type": "string",
+            "description": "Error class, see the table in the overview."
+          },
+          "message": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer"
+          },
+          "validationErrors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            }
+          }
+        }
+      },
+      "FieldError": {
+        "type": "object",
+        "properties": {
+          "property": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "Unauthorized": {
+        "description": "Token missing or invalid",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "message": "Unauthorized",
+              "statusCode": 401,
+              "error": "UnauthorizedException"
+            }
+          }
+        }
+      },
+      "NotFound": {
+        "description": "Order not found",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "message": "Payment with id (01a28384-0000-7000-8000-000000000000) not found",
+              "error": "PaymentNotFoundError",
+              "statusCode": 404
+            }
+          }
+        }
+      },
+      "TooMany": {
+        "description": "Rate limit exceeded",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "message": "ThrottlerException: Too Many Requests",
+              "error": "ThrottlerException",
+              "statusCode": 429
+            }
+          }
+        }
+      }
+    }
+  }
+}
